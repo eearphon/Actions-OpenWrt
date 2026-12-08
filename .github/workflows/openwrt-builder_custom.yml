@@ -76,7 +76,7 @@ env:
 jobs:
   build:
     if: github.event.repository.owner.id == github.event.sender.id
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions: 
       contents: write
       actions: write
@@ -220,9 +220,6 @@ jobs:
       id: patches
       run: |
         df -h && pwd && ls -l
-        mkdir -p openwrt/feeds/helloworld/gn/patches/
-        cp patches/050-fix-old-clang-libstdcxx-compat.patch openwrt/feeds/helloworld/gn/patches/
-        echo "Apply patches ok."
 
     - name: Compile the firmware
       id: compile
