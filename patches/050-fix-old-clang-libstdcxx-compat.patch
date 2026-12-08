@@ -92,3 +92,14 @@ and use brace initialization when appending header violations.
      }
      return false;
    }
+@@ -595,8 +595,8 @@ bool HeaderChecker::CheckFile(const TargetVector& targets,
+                          file.GetType() == SourceFile::SOURCE_H,
+                      input_file, included_file, inc.location, &include_errors);
+         for (auto& e : include_errors) {
+-          violations->emplace_back(std::move(e), from_target, file,
+-                                   std::move(included_file));
++          violations->push_back(Violation{
++              std::move(e), from_target, file, std::move(included_file)});
+         }
+       }
+     }
