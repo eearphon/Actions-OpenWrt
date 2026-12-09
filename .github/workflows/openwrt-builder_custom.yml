@@ -65,25 +65,77 @@ on:
 env:
   FEEDS_CONF: feeds.conf.default
   CONFIG_FILE: .config
-  DIY_P1_SH: diy-part1_${{ github.event.inputs.diy-partx_suffix }}.sh
-  DIY_P2_SH: diy-part2_${{ github.event.inputs.diy-partx_suffix }}.sh
-  LAN_IP: ${{ github.event.inputs.lanip }}
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
+  FIRMWARE_IMAGE_PATTERN: '(\.(bin(\.gz)?|img(\.gz)?|iso|itb|ubi|ubifs|trx|chk|elf|fit|uImage|vmdk|vdi|vhd|vhdx|qcow2)|-sysupgrade\.tar(\.gz)?)$'
   TZ: Asia/Shanghai
- 
+
 jobs:
   build:
     if: github.event.repository.owner.id == github.event.sender.id
     runs-on: ubuntu-24.04
-    permissions: 
-      contents: write
-      actions: write
+    permissions:
+      contents: read
+    outputs:
+      firmware_artifact_id: ${{ steps.firmware.outputs.artifact-id }}
+      release_tag: ${{ steps.tag.outputs.release_tag }}
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      with:
+        persist-credentials: false
+
+    - name: Validate build inputs
+      env:
+        SOURCE: ${{ github.event.inputs.repourl }}
+        DIY_SUFFIX: ${{ github.event.inputs.diy-partx_suffix }}
+        LAN_IP: ${{ github.event.inputs.lanip }}
+        KERNEL_VER: ${{ github.event.inputs.kernel_ver }}
+      run: |
+        repo_url=${SOURCE%%;*}
+        repo_branch=
+        if [[ "$SOURCE" == *';'* ]]; then
+          repo_branch=${SOURCE#*;}
+        fi
+        if [[ ! "$repo_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+){2,}/?$ ]]; then
+          echo '::error::repourl must be an HTTPS repository URL, optionally followed by ;branch.'
+          exit 1
+        fi
+        if [[ -n "$repo_branch" ]] && { [[ "$repo_branch" == -* || "$repo_branch" == *';'* ]] || ! git check-ref-format "refs/heads/$repo_branch"; }; then
+          echo '::error::repourl contains an invalid branch or tag name.'
+          exit 1
+        fi
+        if [[ -n "$DIY_SUFFIX" && ! "$DIY_SUFFIX" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo '::error::Invalid DIY script suffix.'
+          exit 1
+        fi
+        if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$LAN_IP"; then
+          echo '::error::lanip must be an IPv4 address.'
+          exit 1
+        fi
+        if [[ -n "$KERNEL_VER" && ! "$KERNEL_VER" =~ ^[0-9]+[.][0-9]+([.][0-9]+)?$ ]]; then
+          echo '::error::kernel_ver must be a dotted kernel version.'
+          exit 1
+        fi
+
+        repo_path=${repo_url#https://*/}
+        repo_owner=${repo_path%%/*}
+        diy_p1=
+        diy_p2=
+        if [[ "$DIY_SUFFIX" != disable ]]; then
+          for suffix in "$repo_owner" "${repo_owner}_${repo_branch}" "$DIY_SUFFIX"; do
+            if [[ -f "diy-part1_${suffix}.sh" ]]; then
+              diy_p1="diy-part1_${suffix}.sh"
+            fi
+            if [[ -f "diy-part2_${suffix}.sh" ]]; then
+              diy_p2="diy-part2_${suffix}.sh"
+            fi
+          done
+        fi
+        printf '%s\n' "REPO_URL=$repo_url" "REPO_BRANCH=$repo_branch" "REPOOWNER=$repo_owner" \
+          "DIY_P1_SH=$diy_p1" "DIY_P2_SH=$diy_p2" "LAN_IP=$LAN_IP" "KERNEL_VER=$KERNEL_VER" >> "$GITHUB_ENV"
 
     - name: Initialization environment
       env:
@@ -94,68 +146,69 @@ jobs:
         sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /mnt/workdir
         sudo chown $USER:$GROUPS /mnt/workdir
-        eval $(echo '${{ github.event.inputs.repourl }}' | awk -F";" '{print "var1="$1";repobranch="$2}')
-        echo "REPO_URL=$var1" >> $GITHUB_ENV
-        echo "REPO_BRANCH=$repobranch" >> $GITHUB_ENV
-        repoowner=$(echo '${{ github.event.inputs.repourl }}' | awk -F"/" '{print $4}')
-        echo "REPOOWNER=${repoowner}" >> $GITHUB_ENV
-        if [ ${{ github.event.inputs.diy-partx_suffix }} == 'disable' ]; then
-          echo "DIY_P1_SH=" >> $GITHUB_ENV
-          echo "DIY_P2_SH=" >> $GITHUB_ENV
-        else
-          arr_suffix[0]="${repoowner}"
-          arr_suffix[1]="${repoowner}_${repobranch}"
-          arr_suffix[2]="${{ github.event.inputs.diy-partx_suffix }}"
-          for suffix in "${arr_suffix[@]}"; do
-            if [ -e "diy-part1_${suffix}.sh" ]; then
-              echo "DIY_P1_SH=diy-part1_${suffix}.sh" >> $GITHUB_ENV
-            fi
-            if [ -e "diy-part2_${suffix}.sh" ]; then
-              echo "DIY_P2_SH=diy-part2_${suffix}.sh" >> $GITHUB_ENV
-            fi
-          done
-        fi
-        echo "START_TIMESTAMP=$(date +%s)" >> $GITHUB_ENV
+        printf 'START_TIMESTAMP=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
 
     - name: Clone source code
       working-directory: /mnt/workdir
       run: |
-        df -hT $PWD
-        [ -n "$REPO_BRANCH" ] && branchstr="-b $REPO_BRANCH" || branchstr=''
-        #exit 1
-        git clone $REPO_URL $branchstr --single-branch openwrt
-        ln -sf /mnt/workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        df -hT "$PWD"
+        branch_args=()
+        if [[ -n "$REPO_BRANCH" ]]; then
+          branch_args=(--branch "$REPO_BRANCH")
+        fi
+        git clone --single-branch "${branch_args[@]}" -- "$REPO_URL" openwrt
+        ln -sf /mnt/workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
     - name: Load custom feeds
       env:
         A2FEEDS: ${{ github.event.inputs.append2feeds_conf }}
+        SOURCE_CHECKOUT: ${{ github.event.inputs.checkout }}
       run: |
         [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
         cd openwrt
-        [ -n "${{ github.event.inputs.checkout }}" ] && git reset --hard ${{ github.event.inputs.checkout }}
-        [ -e $GITHUB_WORKSPACE/$DIY_P1_SH ] && sh $GITHUB_WORKSPACE/$DIY_P1_SH || echo "DIY_P1_SH=" >> $GITHUB_ENV
+        if [[ -n "$SOURCE_CHECKOUT" ]]; then
+          commit=$(git rev-parse --verify --end-of-options "${SOURCE_CHECKOUT}^{commit}")
+          git reset --hard "$commit"
+        fi
+        if [[ -n "$DIY_P1_SH" ]]; then
+          sh "$GITHUB_WORKSPACE/$DIY_P1_SH" || echo "DIY_P1_SH=" >> "$GITHUB_ENV"
+        fi
         if [ -n "$A2FEEDS" ]; then
           IFS=',' read -ra array <<< "$A2FEEDS"
           for aline in "${array[@]}"; do
-            trimmed_aline="$(echo "${aline}" | awk '{$1=$1}1')"
-            if [ "$trimmed_aline" == "new" ]; then
-              rm -rf feeds.conf.default
-              git checkout feeds.conf.default
+            line=$(printf '%s\n' "$aline" | awk '{$1=$1}1')
+            if [[ "$line" == new ]]; then
+              git checkout -- feeds.conf.default
               continue
             fi
-            part2=$(echo $trimmed_aline | awk '{print " " $2 " "}')
-            first_char="${trimmed_aline:0:1}"
-            if [ "$first_char" == "1" ]; then
-              delfirst="${trimmed_aline:1}"
-              echo "$delfirst" >> tmpfile1
-              sed -i "/$part2/d" feeds.conf.default
-            else
-              if grep -q "^[^#]*${part2}" feeds.conf.default; then
-                sed -i "/^[^#]*${part2}/c\\${trimmed_aline}" feeds.conf.default
-              else
-                echo "$trimmed_aline" >> feeds.conf.default
-              fi
+            if [[ -z "$line" ]]; then
+              continue
             fi
+            prepend=false
+            if [[ "$line" == 1* ]]; then
+              line=${line:1}
+              prepend=true
+            fi
+            read -r feed_type feed_name feed_source <<< "$line"
+            if [[ -z "$feed_type" || -z "$feed_name" || -z "$feed_source" ]]; then
+              echo '::error::Feed entries must include a type, a name and a source.'
+              exit 1
+            fi
+            if [[ "$prepend" == true ]]; then
+              printf '%s\n' "$line" >> tmpfile1
+            fi
+            FEED_LINE="$line" FEED_NAME="$feed_name" PREPEND="$prepend" awk '
+              $2 == ENVIRON["FEED_NAME"] && (ENVIRON["PREPEND"] == "true" || $0 !~ /^[[:space:]]*#/) {
+                found = 1
+                if (ENVIRON["PREPEND"] != "true") print ENVIRON["FEED_LINE"]
+                next
+              }
+              { print }
+              END {
+                if (!found && ENVIRON["PREPEND"] != "true") print ENVIRON["FEED_LINE"]
+              }
+            ' feeds.conf.default > tmpfile2
+            mv -- tmpfile2 feeds.conf.default
           done
           [ -e tmpfile1 ] && mv feeds.conf.default tmpfile2 && cat tmpfile1 tmpfile2 > feeds.conf.default && rm -rf tmpfile1 tmpfile2
         fi
@@ -163,14 +216,16 @@ jobs:
         pwd && echo $GITHUB_WORKSPACE/$DIY_P1_SH && ls -l
 
     - name: Update feeds
+      env:
+        GO_NEW_VERSION: ${{ github.event.inputs.golangnewver }}
       run: |
         cd openwrt
         ./scripts/feeds update -a
-        [ "${{ github.event.inputs.golangnewver }}" == "true" ] && rm -rf feeds/packages/lang/golang && git clone https://github.com/sbwml/packages_lang_golang -b 22.x feeds/packages/lang/golang
+        [ "$GO_NEW_VERSION" == "true" ] && rm -rf feeds/packages/lang/golang && git clone https://github.com/sbwml/packages_lang_golang -b 22.x feeds/packages/lang/golang
         [ -d feeds/packages/lang/rust ] || tar zxvf $GITHUB_WORKSPACE/extra/rust.tgz -C feeds/packages/
         [ -e feeds/packages_up/net/miniupnpc/package/mbedtls_2.28.0.tgz ] && rm -rf package/libs/mbedtls && tar zxvf feeds/packages_up/net/miniupnpc/package/mbedtls_2.28.0.tgz
         [ -e feeds/packages_up/net/miniupnpc/package/libiconv-full_1.11.1-3.tgz ] && rm -rf package/libs/libiconv-full && tar zxvf feeds/packages_up/net/miniupnpc/package/libiconv-full_1.11.1-3.tgz
-        [ "${{ github.event.inputs.repourl }}" == 'https://github.com/Lienol/openwrt;19.07' ] && (cd include; patch < $GITHUB_WORKSPACE/extra/lienol_openwrt_19.07.patch; cd ..)
+        [ "$REPO_URL;$REPO_BRANCH" == 'https://github.com/Lienol/openwrt;19.07' ] && (cd include; patch < "$GITHUB_WORKSPACE/extra/lienol_openwrt_19.07.patch"; cd ..)
         grep ^GO_VERSION_MAJOR_MINOR feeds/packages/lang/golang/golang/Makefile || echo 'golang version unknow'
         ./scripts/feeds update -i
 
@@ -178,29 +233,34 @@ jobs:
       run: cd openwrt && ./scripts/feeds install -a
 
     - name: Load custom configuration
+      env:
+        A2CONFIG: ${{ github.event.inputs.append2config }}
       run: |
         [ -e files ] && mv files openwrt/files
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         cd openwrt
         [ -e files/usr/bin/myinit.sh ] && chmod u+x files/usr/bin/myinit.sh
-        [ -e $GITHUB_WORKSPACE/$DIY_P2_SH ] && sh $GITHUB_WORKSPACE/$DIY_P2_SH || echo "DIY_P2_SH=" >> $GITHUB_ENV
-        [ -n "${{ github.event.inputs.append2config }}" ] && echo "${{ github.event.inputs.append2config }}" | awk -F"," '{ for(i=1; i<=NF; i++) print $i }' | awk '{$1=$1}1' >> .config
+        if [[ -n "$DIY_P2_SH" ]]; then
+          sh "$GITHUB_WORKSPACE/$DIY_P2_SH" || echo "DIY_P2_SH=" >> "$GITHUB_ENV"
+        fi
+        [ -n "$A2CONFIG" ] && printf '%s\n' "$A2CONFIG" | awk -F"," '{ for(i=1; i<=NF; i++) print $i }' | awk '{$1=$1}1' >> .config
         grep -q ^new .config && sed -i '1,/^new/d' .config
         cat .config
-        sed -i -E "/lan\) ipad=/s/([0-9]{1,3}\.){3}[0-9]{1,3}/${{ env.LAN_IP }}/" package/base-files/files/bin/config_generate
+        sed -i -E "/lan\) ipad=/s/([0-9]{1,3}\.){3}[0-9]{1,3}/$LAN_IP/" package/base-files/files/bin/config_generate
         # if TARGET_x86 then CONFIG_VMDK_IMAGES=y
         sed -i '/config VMDK_IMAGES/,/select PACKAGE_kmod-e1000/ s/\(select PACKAGE_kmod-e1000\)/\1\n\t\tdefault y if TARGET_x86/' config/Config-images.in
         make defconfig
         echo "ARCH=$(grep '^CONFIG_TARGET_ARCH_PACKAGES=' .config | sed -r 's/CONFIG_TARGET_ARCH_PACKAGES="(.*)"/\1/')" >> $GITHUB_ENV
-        if [ -n "${{ github.event.inputs.kernel_ver }}" ]; then
-          eval $(grep '^CONFIG_TARGET.*_DEVICE_.*=y' .config | awk -F"_" '{print "dir1="$3";dir2="$4}')
-          if [ -e target/linux/$dir1/$dir2/config-${{ github.event.inputs.kernel_ver }} ]; then
-            sed -i '/^KERNEL_PATCHVER:=/c\KERNEL_PATCHVER:=${{ github.event.inputs.kernel_ver }}' target/linux/$dir1/Makefile
+        if [[ -n "$KERNEL_VER" ]]; then
+          board=$(sed -n 's/^CONFIG_TARGET_BOARD="\([A-Za-z0-9_-]*\)"$/\1/p' .config)
+          subtarget=$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([A-Za-z0-9_-]*\)"$/\1/p' .config)
+          if [[ -n "$board" && -n "$subtarget" && -f "target/linux/$board/$subtarget/config-$KERNEL_VER" ]]; then
+            sed -i "/^KERNEL_PATCHVER:=/c\\KERNEL_PATCHVER:=$KERNEL_VER" "target/linux/$board/Makefile"
           fi
         fi
 
     - name: Cache
-      uses: stupidloud/cachewrtbuild@main
+      uses: stupidloud/cachewrtbuild@2c462489b3e964576f84e90b5c8bf181b9786ac2 # main
       if: ${{ github.event.inputs.use_cache != 'disable' }}
       with:
         ccache: ${{ github.event.inputs.use_cache == 'cache_ccache' }}
@@ -234,7 +294,8 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date -d @${{ env.START_TIMESTAMP }} +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        file_date=$(date -d "@$START_TIMESTAMP" +'%Y%m%d%H%M')
+        printf 'FILE_DATE=_%s\n' "$file_date" >> "$GITHUB_ENV"
         echo "VERSION_KERNEL=$(./scripts/getver.sh)_$(awk -F'[_=]' '/^CONFIG_LINUX_/ && $5=="y" {printf "%s.%s", $3, $4}' .config)" >> $GITHUB_ENV
 
     - name: Check space usage
@@ -242,7 +303,7 @@ jobs:
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -250,66 +311,162 @@ jobs:
 
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: success() && steps.compile.outputs.status == 'success' && (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true')
       run: |
         cd openwrt
-        mkdir -p assets
-        cp .config assets/config.full
-        cp feeds.conf.default assets/
-        cp bin/targets/*/*/* assets/ || :
-        rm bin/targets/*/*/* || :
-        tar zcvf assets/packages.tgz bin/*
-        cd assets/
-        [ -e openwrt-x86-64-generic-squashfs-combined-efi.vmdk ] && mv openwrt-x86-64-generic-squashfs-combined-efi.vmdk openwrt-x86-64-generic-squashfs-combined-efi_${{ env.VERSION_KERNEL }}_${{ github.event.inputs.lanip }}.vmdk
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
-
-    - name: Upload firmware directory
-      uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
-      with:
-        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-        path: ${{ env.FIRMWARE }}
+        shopt -s nullglob
+        target_files=()
+        has_image=false
+        for file in bin/targets/*/*/*; do
+          if [[ ! -f "$file" || -L "$file" ]]; then
+            continue
+          fi
+          target_files+=("$file")
+          if [[ -s "$file" && "${file##*/}" =~ $FIRMWARE_IMAGE_PATTERN ]]; then
+            has_image=true
+          fi
+        done
+        if [[ "$has_image" != true ]]; then
+          echo '::error::No non-empty firmware image found under bin/targets.'
+          exit 1
+        fi
+        if [[ ! "$VERSION_KERNEL" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+          echo '::error::Invalid OpenWrt version for firmware filenames.'
+          exit 1
+        fi
+        assets=$(mktemp -d "$RUNNER_TEMP/openwrt-firmware.XXXXXX")
+        cp -- .config "$assets/config.full"
+        cp -- feeds.conf.default "${target_files[@]}" "$assets/"
+        rm -- "${target_files[@]}"
+        tar zcvf "$assets/packages.tgz" bin/*
+        vmdk=openwrt-x86-64-generic-squashfs-combined-efi
+        if [[ -f "$assets/$vmdk.vmdk" ]]; then
+          mv -- "$assets/$vmdk.vmdk" "$assets/${vmdk}_${VERSION_KERNEL}_${LAN_IP}.vmdk"
+        fi
+        printf 'directory=%s\n' "$assets" >> "$GITHUB_OUTPUT"
 
     - name: Generate release tag
       id: tag
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.organize.outputs.directory != '' && env.UPLOAD_RELEASE == 'true'
+      env:
+        FIRMWARE: ${{ steps.organize.outputs.directory }}
+        RELEASE_NOTES: ${{ github.event.inputs.notes }}
       run: |
-        echo "release_tag=$(date -d @${{ env.START_TIMESTAMP }} +"%Y.%m.%d-%H%M")_$VERSION_KERNEL" >> $GITHUB_OUTPUT
-        echo "## Summary" >> release.txt
-        echo "- **Build time:** $(date -d @${{ env.START_TIMESTAMP }} +"%Y.%m.%d %H:%M")" >> release.txt
-        echo "- **CONFIG_TARGET:** $(grep '^CONFIG_TARGET_.*=y' openwrt/.config | awk 'NR==3' | sed -r 's/CONFIG_TARGET_(.*)=y/\1/')" >> release.txt
-        echo "- **REPO_URL:** ${{ env.REPO_URL }}" >> release.txt
-        echo "- **REPO_BRANCH:** ${{ env.REPO_BRANCH }}" >> release.txt
-        echo "- **DIY_P1_SH:** ${{ env.DIY_P1_SH }}" >> release.txt
-        echo "- **DIY_P2_SH:** ${{ env.DIY_P2_SH }}" >> release.txt
-        echo "- **VERSION_KERNEL:** ${{ env.VERSION_KERNEL }}" >> release.txt
-        echo "- **LAN_IP:** ${{ env.LAN_IP }}" >> release.txt
-        echo "- **Notes:** ${{ github.event.inputs.notes }}" >> release.txt
-        echo "## Luci app" >> release.txt
-        grep ^luci-app- ${{ env.FIRMWARE }}/openwrt-*.manifest | awk 'BEGIN { print "**Name**|**Version**\n-|-" } { split($0, arr, " - "); print arr[1] "|" arr[2] }' >> release.txt
-        echo "status=success" >> $GITHUB_OUTPUT
-        pwd && ls -al
+        tag_date=$(date -d "@$START_TIMESTAMP" +'%Y.%m.%d-%H%M')
+        build_time=$(date -d "@$START_TIMESTAMP" +'%Y.%m.%d %H:%M')
+        target=$(awk '/^CONFIG_TARGET_.*=y$/ && ++count == 3 { sub(/^CONFIG_TARGET_/, ""); sub(/=y$/, ""); print; exit }' openwrt/.config)
+        {
+          printf '%s\n' '## Summary' \
+            "- **Build time:** $build_time" "- **CONFIG_TARGET:** $target" \
+            "- **REPO_URL:** $REPO_URL" "- **REPO_BRANCH:** $REPO_BRANCH" \
+            "- **DIY_P1_SH:** $DIY_P1_SH" "- **DIY_P2_SH:** $DIY_P2_SH" \
+            "- **VERSION_KERNEL:** $VERSION_KERNEL" "- **LAN_IP:** $LAN_IP" \
+            "- **Notes:** $RELEASE_NOTES"
+          shopt -s nullglob
+          manifests=("$FIRMWARE"/*.manifest)
+          if (( ${#manifests[@]} )); then
+            printf '%s\n' '## Luci app' '**Name**|**Version**' '-|-'
+            awk -F ' - ' '/^luci-app-/ { print $1 "|" $2 }' "${manifests[@]}"
+          fi
+        } > "$FIRMWARE/release.txt"
+        printf 'release_tag=%s_%s\n' "$tag_date" "$VERSION_KERNEL" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware directory
+      id: firmware
+      if: success() && steps.organize.outputs.directory != ''
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      with:
+        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ steps.organize.outputs.directory }}
+        if-no-files-found: error
+        overwrite: true
+
+  publish:
+    needs: build
+    if: success() && needs.build.outputs.release_tag != '' && needs.build.outputs.firmware_artifact_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - name: Validate artifact ID
+      env:
+        ARTIFACT_ID: ${{ needs.build.outputs.firmware_artifact_id }}
+      run: |
+        if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+          echo '::error::Invalid firmware artifact ID.'
+          exit 1
+        fi
+
+    - name: Download firmware
+      uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+      with:
+        artifact-ids: ${{ needs.build.outputs.firmware_artifact_id }}
+        path: firmware
+
+    - name: Prepare release
+      id: release
+      env:
+        TAG_BASE: ${{ needs.build.outputs.release_tag }}
+      run: |
+        if [[ ! "$TAG_BASE" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{4}_[A-Za-z0-9._+-]+$ ]]; then
+          echo '::error::Invalid release tag from the build job.'
+          exit 1
+        fi
+        tag="${TAG_BASE}_${GITHUB_RUN_ID}"
+        git check-ref-format "refs/tags/$tag"
+        if [[ ! -s firmware/release.txt || ! -s firmware/config.full ||
+              ! -f firmware/feeds.conf.default || ! -s firmware/packages.tgz ]]; then
+          echo '::error::The downloaded firmware artifact is incomplete.'
+          exit 1
+        fi
+        shopt -s nullglob dotglob
+        has_image=false
+        for file in firmware/*; do
+          if [[ ! -f "$file" || -L "$file" ]]; then
+            echo '::error::The firmware artifact must contain only regular files.'
+            exit 1
+          fi
+          if [[ -s "$file" && "${file##*/}" =~ $FIRMWARE_IMAGE_PATTERN ]]; then
+            has_image=true
+          fi
+        done
+        if [[ "$has_image" != true ]]; then
+          echo '::error::The downloaded artifact contains no non-empty firmware image.'
+          exit 1
+        fi
+        mv -- firmware/release.txt release.txt
+        printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@master
-      if: steps.tag.outputs.status == 'success' && !cancelled()
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
       with:
-        tag_name: ${{ steps.tag.outputs.release_tag }}
+        tag_name: ${{ steps.release.outputs.tag }}
         body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
+        files: firmware/*
+        fail_on_unmatched_files: true
 
+  cleanup-runs:
+    needs: [build, publish]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
     - name: Delete workflow runs
-      uses: Mattraks/delete-workflow-runs@main
+      uses: Mattraks/delete-workflow-runs@0cf693bc9909e5e867ee8f27b813224ba862939c # v2
       with:
         retain_days: 0
         keep_minimum_runs: 2
 
+  cleanup-releases:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
     - name: Delete older releases (Official Script)
-      uses: actions/github-script@v7
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
       with:
         script: |
           const releases = await github.rest.repos.listReleases({
