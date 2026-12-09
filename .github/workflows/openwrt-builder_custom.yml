@@ -289,7 +289,11 @@ jobs:
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
+        compile_start=$SECONDS
         make -j$(nproc) || make -j1 V=s
+        compile_seconds=$((SECONDS - compile_start))
+        printf 'duration=%02d:%02d:%02d\n' \
+          "$((compile_seconds / 3600))" "$((compile_seconds / 60 % 60))" "$((compile_seconds % 60))" >> "$GITHUB_OUTPUT"
         #mkdir -p bin/targets/x86/64 && ls -l >> bin/targets/x86/64/openwrt_files.txt && env >> bin/targets/x86/64/env.txt
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
@@ -349,15 +353,17 @@ jobs:
       id: tag
       if: success() && steps.organize.outputs.directory != '' && env.UPLOAD_RELEASE == 'true'
       env:
+        COMPILE_DURATION: ${{ steps.compile.outputs.duration }}
         FIRMWARE: ${{ steps.organize.outputs.directory }}
         RELEASE_NOTES: ${{ github.event.inputs.notes }}
       run: |
         tag_date=$(date -d "@$START_TIMESTAMP" +'%Y.%m.%d-%H%M')
-        build_time=$(date -d "@$START_TIMESTAMP" +'%Y.%m.%d %H:%M')
+        build_start_time=$(date -d "@$START_TIMESTAMP" +'%Y.%m.%d %H:%M')
         target=$(awk '/^CONFIG_TARGET_.*=y$/ && ++count == 3 { sub(/^CONFIG_TARGET_/, ""); sub(/=y$/, ""); print; exit }' openwrt/.config)
         {
           printf '%s\n' '## Summary' \
-            "- **Build time:** $build_time" "- **CONFIG_TARGET:** $target" \
+            "- **Build start time:** $build_start_time" "- **Compile duration:** $COMPILE_DURATION" \
+            "- **CONFIG_TARGET:** $target" \
             "- **REPO_URL:** $REPO_URL" "- **REPO_BRANCH:** $REPO_BRANCH" \
             "- **DIY_P1_SH:** $DIY_P1_SH" "- **DIY_P2_SH:** $DIY_P2_SH" \
             "- **VERSION_KERNEL:** $VERSION_KERNEL" "- **LAN_IP:** $LAN_IP" \
