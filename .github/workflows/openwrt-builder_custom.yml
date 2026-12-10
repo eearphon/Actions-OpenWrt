@@ -77,6 +77,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      TOOLCHAIN_CACHE_PATHS: |
+        /mnt/workdir/openwrt/staging_dir/host*
+        /mnt/workdir/openwrt/staging_dir/toolchain-*
     outputs:
       firmware_artifact_id: ${{ steps.firmware.outputs.artifact-id }}
       release_tag: ${{ steps.tag.outputs.release_tag }}
@@ -259,14 +263,6 @@ jobs:
           fi
         fi
 
-    - name: Cache
-      uses: stupidloud/cachewrtbuild@2c462489b3e964576f84e90b5c8bf181b9786ac2 # main
-      if: ${{ github.event.inputs.use_cache != 'disable' }}
-      with:
-        ccache: ${{ github.event.inputs.use_cache == 'cache_ccache' }}
-        mixkey: ${{ env.REPOOWNER }}-${{ env.ARCH }}
-        prefix: ${{ github.workspace }}/openwrt
-
     - name: Download package
       id: package
       run: |
@@ -275,6 +271,68 @@ jobs:
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compute toolchain cache key
+      id: toolchain-key
+      if: github.event.inputs.use_cache != 'disable'
+      working-directory: /mnt/workdir/openwrt
+      shell: bash
+      run: |
+        shopt -s inherit_errexit
+        source_commit=$(git rev-parse HEAD)
+        toolchain_inputs=(Makefile rules.mk config include scripts target toolchain tools)
+        fingerprint=$(
+          {
+            printf '%s\n' "$REPO_URL" "$source_commit"
+            sha256sum /etc/os-release .config
+            git diff --binary --no-ext-diff HEAD -- "${toolchain_inputs[@]}"
+            git ls-files --others --exclude-standard -z -- "${toolchain_inputs[@]}" | xargs -0 -r sha256sum --
+          } | sha256sum
+        )
+        printf 'key=openwrt-toolchain-v1-%s-%s-%s\n' \
+          "$RUNNER_OS" "$RUNNER_ARCH" "${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore toolchain cache
+      id: restore-toolchain
+      if: github.event.inputs.use_cache != 'disable'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.TOOLCHAIN_CACHE_PATHS }}
+        key: ${{ steps.toolchain-key.outputs.key }}
+
+    - name: Cache compiler objects
+      uses: stupidloud/cachewrtbuild@2c462489b3e964576f84e90b5c8bf181b9786ac2 # main
+      if: github.event.inputs.use_cache == 'cache_ccache'
+      with:
+        ccache: true
+        toolchain: false
+        mixkey: ${{ env.REPOOWNER }}-${{ env.ARCH }}
+        prefix: ${{ github.workspace }}/openwrt
+
+    - name: Build toolchain
+      id: build-toolchain
+      if: github.event.inputs.use_cache != 'disable' && steps.restore-toolchain.outputs.cache-hit != 'true'
+      working-directory: /mnt/workdir/openwrt
+      run: |
+        jobs=$(nproc)
+        toolchain_start=$SECONDS
+        make -j"$jobs" tools/install || make -j1 V=s tools/install
+        make -j"$jobs" toolchain/install || make -j1 V=s toolchain/install
+        printf 'duration_seconds=%s\n' "$((SECONDS - toolchain_start))" >> "$GITHUB_OUTPUT"
+
+    - name: Save toolchain cache
+      if: success() && steps.build-toolchain.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.TOOLCHAIN_CACHE_PATHS }}
+        key: ${{ steps.toolchain-key.outputs.key }}
+
+    - name: Use cached toolchain
+      if: steps.restore-toolchain.outputs.cache-hit == 'true'
+      working-directory: /mnt/workdir/openwrt
+      run: |
+        # Match cachewrtbuild's skip behavior for the restored host tools and toolchain.
+        sed -i -E 's/ \$\((tools|toolchain)\/stamp-(compile|install)\)//g' Makefile
 
     #- name: Apply patches
     #  id: patches
@@ -286,12 +344,14 @@ jobs:
 
     - name: Compile the firmware
       id: compile
+      env:
+        TOOLCHAIN_DURATION_SECONDS: ${{ steps.build-toolchain.outputs.duration_seconds || '0' }}
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
         compile_start=$SECONDS
         make -j$(nproc) || make -j1 V=s
-        compile_seconds=$((SECONDS - compile_start))
+        compile_seconds=$((SECONDS - compile_start + TOOLCHAIN_DURATION_SECONDS))
         printf 'duration=%02d:%02d:%02d\n' \
           "$((compile_seconds / 3600))" "$((compile_seconds / 60 % 60))" "$((compile_seconds % 60))" >> "$GITHUB_OUTPUT"
         #mkdir -p bin/targets/x86/64 && ls -l >> bin/targets/x86/64/openwrt_files.txt && env >> bin/targets/x86/64/env.txt
