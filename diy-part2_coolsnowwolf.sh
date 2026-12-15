@@ -48,10 +48,31 @@ CONFIG_PACKAGE_odhcpd-ipv6only=y
 CONFIG_PACKAGE_luci-app-transmission=y
 CONFIG_PACKAGE_luci-app-aliyundrive-webdav=y
 CONFIG_PACKAGE_luci-app-openlist2=y
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
 CONFIG_PACKAGE_ftp=y
 CONFIG_BUSYBOX_CUSTOM=y
 CONFIG_BUSYBOX_CONFIG_TELNET=y
 CONFIG_VMDK_IMAGES=y
 EOF
 
-sed -i '\#^exit 0#i\[ -f /usr/bin/myinit.sh \] \&\& /usr/bin/myinit.sh' package/base-files/files/etc/rc.local
+mkdir -p files/etc/hotplug.d/block files/etc/init.d files/etc/rc.d files/lib/upgrade/keep.d || exit 1
+cat > files/etc/hotplug.d/block/99-myinit <<'EOF' || exit 1
+#!/bin/sh
+[ "$ACTION" = add ] && [ -n "$DEVNAME" ] && [ -f /tmp/myinit.ready ] || return 0
+/bin/sh /usr/bin/myinit.sh "$DEVNAME" </dev/null >/dev/null 2>&1 &
+EOF
+
+cat > files/etc/init.d/myinit <<'EOF' || exit 1
+#!/bin/sh /etc/rc.common
+START=99
+
+start() {
+    : > /tmp/myinit.ready || return 1
+    /bin/sh /usr/bin/myinit.sh
+}
+EOF
+
+chmod 0755 files/etc/init.d/myinit || exit 1
+ln -snf ../init.d/myinit files/etc/rc.d/S99myinit || exit 1
+printf '%s\n' /etc/myinit.done > files/lib/upgrade/keep.d/myinit
